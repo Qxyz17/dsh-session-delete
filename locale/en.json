@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Delete conversation",
+    "description": "Adds a red Delete conversation action to each conversation's menu. Confirming stops the conversation and permanently removes its log, projection cache, resume marker and workspace reference."
+  }
+}
