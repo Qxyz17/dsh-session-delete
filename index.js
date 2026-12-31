@@ -1,30 +1,18 @@
 /**
- * Deletes one conversation: stops its live agent, removes the log directory,
- * and drops the bookkeeping that would otherwise keep showing the row.
+ * Deletes one conversation together with its subagent and side-conversation
+ * descendants. Live agents in the deletion set are released during the
+ * official stop phase, before the workspace registry takes its write locks;
+ * the registry removes stored history and bookkeeping, and open pages are
+ * notified through the existing api-session/removed event.
  */
-import { rm } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
-
 export const name = 'session-delete'
 export const inject = ['webServer', 'sessionPersistence', 'sessions', 'agents', 'workspaceRegistry']
 
 const EFFECT_META = Symbol.for('cordis.effect')
+/** Root session ids with an in-flight HTTP deletion. */
 const deleting = new Set()
-
-class NotFoundError extends Error {}
-
-function encodeSegment(raw) {
-  if (raw === '.') return '~002E'
-  if (raw === '..') return '~002E~002E'
-  let out = ''
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i)
-    const ch = String.fromCharCode(code)
-    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch
-    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
-  }
-  return out
-}
+/** Root session ids whose official deletion dispatch is running. */
+const pendingRoots = new Set()
 
 function findEffect(ctx, label) {
   for (const runtime of ctx.registry.values()) {
@@ -40,88 +28,94 @@ function findEffect(ctx, label) {
 
 async function disposeLive(ctx, id) {
   const alive = () => ctx.agents.get(id) !== undefined || ctx.sessions.get(id) !== undefined
-  if (!alive()) return
-  // AgentLoop only exposes per-agent teardown through these effect disposers.
-  const lifecycle = findEffect(ctx, `agentLoop.lifecycle(${id})`)
-  if (lifecycle !== undefined) await lifecycle()
-  if (alive()) {
-    const scope = findEffect(ctx, `agentLoop.scope(${id})`)
-    if (scope !== undefined) await scope()
+  let lastError
+  for (let attempt = 0; attempt < 280 && alive(); attempt++) {
+    // AgentLoop exposes per-agent teardown only through these Cordis effect
+    // disposers. Calling them runs the same ordered teardown as factory unload:
+    // cancel/dispose the driver, drain and close the writer, then leave registries.
+    // Another owner (the subagent stop listener) may be tearing down the same
+    // agent concurrently; an already-claimed disposer is a no-op, so wait for
+    // the shared teardown to finish instead of reporting a failure.
+    const disposer = findEffect(ctx, `agentLoop.lifecycle(${id})`) ?? findEffect(ctx, `agentLoop.scope(${id})`)
+    if (disposer === undefined) {
+      if (attempt === 0) break
+    } else {
+      try {
+        await disposer()
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (alive()) await new Promise((resolve) => setTimeout(resolve, 10))
   }
-  if (alive()) throw new Error(`could not stop the live agent for session "${id}"`)
+  if (alive()) throw new Error(`could not stop the live agent for session "${id}"`, lastError === undefined ? undefined : { cause: lastError })
 }
 
-function sessionDirectory(persistence, snapshot, id) {
-  const location = snapshot?.location
-  if (location?.kind !== 'jsonl' || typeof location.path !== 'string') return undefined
-  const rootValue = persistence.root
-  if (typeof rootValue !== 'string') throw new Error('session storage root is unavailable')
-  const root = resolve(rootValue)
-  const dir = resolve(dirname(location.path))
-  if (basename(dir) !== encodeSegment(id)) {
-    throw new Error('session directory does not match the session id')
-  }
-  const rel = relative(root, dir)
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
-    throw new Error('session directory is outside the session root')
-  }
-  if (dirname(dirname(dir)).toLowerCase() !== root.toLowerCase()) {
-    throw new Error('unexpected session directory depth')
-  }
-  return dir
-}
-
-async function detachFromWorkspaces(ctx, id) {
-  const registry = ctx.workspaceRegistry
-  if (registry.archivedSessionIds.includes(id)) await registry.unarchiveSession(id)
-  if (registry.pinnedSessionIds.includes(id)) await registry.unpinSession(id)
-  for (const workspace of registry.list()) {
-    if (workspace.sessionIds.includes(id)) await workspace.detachSession(id)
-  }
-}
-
-async function deleteProjectionCache(ctx, id) {
+async function deleteProjectionCache(ctx, ids) {
   const cache = ctx.get('sessionProjectionCache')
   const table = cache?.table
-  if (table !== undefined && typeof table.delete === 'function') await table.delete(id)
+  if (table === undefined || typeof table.delete !== 'function') return
+  for (const id of ids) await table.delete(id)
 }
 
-async function deleteAutoResumeMarker(ctx, id) {
+async function deleteAutoResumeMarkers(ctx, ids) {
   const auto = ctx.get('sessionAutoResume')
   if (auto === undefined) return
-  if (auto.domain?.table !== undefined) {
-    await auto.writes
-    await auto.domain.table('running').delete(id)
+  for (const id of ids) {
+    if (auto.domain?.table !== undefined) {
+      await auto.writes
+      await auto.domain.table('running').delete(id)
+    }
+    if (auto.items instanceof Map) auto.items.delete(id)
   }
-  if (auto.items instanceof Map) auto.items.delete(id)
   if (Array.isArray(auto.queue)) {
     for (let i = auto.queue.length - 1; i >= 0; i--) {
-      if (auto.queue[i] === id) auto.queue.splice(i, 1)
+      if (ids.includes(auto.queue[i])) auto.queue.splice(i, 1)
     }
   }
-  if (auto.continued instanceof Set) auto.continued.delete(id)
+  if (auto.continued instanceof Set) {
+    for (const id of ids) auto.continued.delete(id)
+  }
   if (typeof auto.publish === 'function') auto.publish()
 }
 
+function notifyRemoved(ctx, id) {
+  try {
+    ctx.emit('api-session/removed', id)
+  } catch (error) {
+    ctx.logger?.warn?.('session-delete: notifying removal of "%s" failed: %s', id, error)
+  }
+}
+
 async function deleteSession(ctx, id) {
-  const persistence = ctx.sessionPersistence
   const liveBefore = ctx.agents.get(id) !== undefined || ctx.sessions.get(id) !== undefined
-  const storedBefore = await persistence.stat(id)
-  if (!liveBefore && storedBefore === undefined) throw new NotFoundError(`session "${id}" was not found`)
-
-  await disposeLive(ctx, id)
-
-  let snapshot = await persistence.stat(id)
-  if (snapshot === undefined) snapshot = storedBefore
-  const dir = sessionDirectory(persistence, snapshot, id)
-  if (dir !== undefined) await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
-
-  await detachFromWorkspaces(ctx, id)
-  await deleteProjectionCache(ctx, id)
-  await deleteAutoResumeMarker(ctx, id)
-  // A live session already emitted api-session/removed while leaving its agent
-  // registry; a cold one needs the same notice so open pages drop the row.
-  ctx.emit('api-session/removed', id)
+  pendingRoots.add(id)
+  try {
+    // 0.4.1 official deletion: removes the root and every subagent/side
+    // descendant from persistence (descendants first), updates the header index,
+    // workspace accounts, archive and pin sets, and announces gone ids. It
+    // dispatches workspace/session-stop first; the listener below releases the
+    // live root inside that window.
+    let ids
+    try {
+      const removed = await ctx.workspaceRegistry.deleteSession(id)
+      ids = Array.isArray(removed) && removed.length > 0 ? removed : [id]
+    } catch (error) {
+      // A live-only root (never materialized on disk) leaves nothing to delete
+      // after its release; the official registry reports it as unknown.
+      const goneAfterRelease = error?.name === 'WorkspaceUnknownSessionError'
+        && liveBefore
+        && ctx.agents.get(id) === undefined
+        && ctx.sessions.get(id) === undefined
+      if (!goneAfterRelease) throw error
+      ids = [id]
+      notifyRemoved(ctx, id)
+    }
+    await deleteProjectionCache(ctx, ids)
+    await deleteAutoResumeMarkers(ctx, ids)
+  } finally {
+    pendingRoots.delete(id)
+  }
 }
 
 function sameOrigin(request) {
@@ -162,6 +156,18 @@ function readBody(request, limit) {
   })
 }
 
+function statusForDeleteError(error) {
+  switch (error?.name) {
+    case 'WorkspaceUnknownSessionError':
+    case 'SessionPersistenceNotFoundError': return 404
+    case 'WorkspaceSessionDeleteOriginError':
+    case 'WorkspaceSessionReleaseTimeoutError':
+    case 'SessionAlreadyOwnedError': return 409
+    case 'WorkspaceSessionDeleteUnsupportedError': return 501
+    default: return 500
+  }
+}
+
 async function handleDelete(ctx, request, response) {
   if (request.method !== 'POST') {
     response.writeHead(405, { allow: 'POST' })
@@ -194,7 +200,7 @@ async function handleDelete(ctx, request, response) {
     sendJson(response, 200, { ok: true })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    sendJson(response, error instanceof NotFoundError ? 404 : 500, { ok: false, error: message })
+    sendJson(response, statusForDeleteError(error), { ok: false, error: message })
     ctx.logger?.warn?.('session-delete: deleting "%s" failed: %s', id, message)
   } finally {
     deleting.delete(id)
@@ -202,6 +208,21 @@ async function handleDelete(ctx, request, response) {
 }
 
 export function apply(ctx) {
+  // The official registry announces confirmed deletions on all sessions, including
+  // descendants and deletions started by other callers. Open pages use the
+  // older api-session/removed notice to drop the row and its projections.
+  ctx.effect(() => ctx.on('workspace/session-deleted', ({ sessionIds }) => {
+    for (const id of sessionIds ?? []) notifyRemoved(ctx, id)
+  }), 'session-delete: removal notices')
+  // Agent handles are owned by their creating fiber, not by the registry. The
+  // official stop only cancels a running turn; release every member of a
+  // deletion set here. The deletion dispatch carries its root, while archive
+  // stops carry only the archived session and never match an in-flight root.
+  ctx.effect(() => ctx.on('workspace/session-stop', async ({ sessionIds }) => {
+    if (pendingRoots.size === 0 || !Array.isArray(sessionIds)) return
+    if (!sessionIds.some(id => pendingRoots.has(id))) return
+    for (const id of sessionIds) await disposeLive(ctx, id)
+  }), 'session-delete: stop deleted sessions')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-session-delete/delete',

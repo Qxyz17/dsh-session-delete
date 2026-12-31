@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Adds a red Delete conversation action to each conversation's menu, with a confirmation dialog.",
   "engines": {
-    "dsh": "^0.2.3-alpha.4"
+    "dsh": "^0.4.1-alpha.1"
   },
   "exports": {
     ".": "./index.js",
