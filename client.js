@@ -235,8 +235,12 @@ window.__ModuleLoader__.load({
             onClose: () => { setRequest(null) },
             onDone: () => {
               setRequest(null)
-              const ws = ctx.get('uiWorkspace')
-              if (ws?.mainReference?.sessionId === snapshot.sessionId) ws.clearMain?.()
+              try {
+                const ws = ctx.get('uiWorkspace')
+                if (ws?.mainReference?.sessionId === snapshot.sessionId) ws.clearMain?.()
+              } catch (error) {
+                console.warn('session-delete: closing the deleted conversation view failed:', error)
+              }
               ctx.contextMenus.notify(t('deleted'), true)
             },
             onFailed: (message) => { ctx.contextMenus.notify(t('failed', { message }), false) },
